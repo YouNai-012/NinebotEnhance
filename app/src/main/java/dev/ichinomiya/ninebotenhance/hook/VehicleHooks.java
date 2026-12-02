@@ -45,7 +45,7 @@ public final class VehicleHooks {
     private volatile Class<?> deviceClass;
     private final AtomicInteger sent=new AtomicInteger(),replied=new AtomicInteger(),silent=new AtomicInteger(),pending=new AtomicInteger(),silenceLogged=new AtomicInteger();
     private volatile long nextAttempt,lastReply,lastCensus,lastDisplayVoltage,lastTyreRead,lastVoltageRead,lastCrossCheck;
-    private volatile boolean sessionLogged,probed;
+    private volatile boolean sessionLogged,probed,skinProbed;
     private volatile WidgetSettings settings=WidgetSettings.DEFAULT;
     /** Lithium bay mask observed passively from the rBool register Ninebot polls itself; -1 until seen. */
     private volatile int bays=-1;
@@ -194,6 +194,7 @@ public final class VehicleHooks {
         if(now-lastCensus>=CENSUS_INTERVAL_MS){lastCensus=now;reader.post(this::reportCensus);}
         if(now<nextAttempt)return;
         nextAttempt=now+ATTEMPT_INTERVAL_MS;
+        if(!skinProbed){skinProbed=true;reader.post(this::skinProbe);}
         reader.post(()->refresh(vehicle));
     }
     /** Session end or disabled switch: flush the census, forget per-session state and let the next session read immediately. */
@@ -248,6 +249,31 @@ public final class VehicleHooks {
         if(!muted.contains(BatteryTelemetry.VRLA_VOLTAGE_COMMAND))return BatteryTelemetry.VRLA_VOLTAGE_COMMAND;
         for(String bay:BatteryTelemetry.bayCommands(bays))if(!muted.contains(bay))return bay;
         return null;
+    }
+    /** One-shot skin protocol probe: inject a fileInfo command (0x76) on board tft and send it once. */
+    private void skinProbe(){
+        Class<?> type=deviceClass;if(type==null)return;
+        try{
+            Object device=connectedDevice(type);
+            if(device==null){frames.report("SKIN probe: no connected device");return;}
+            Field factoryField=device.getClass().getDeclaredField("commandFactory");factoryField.setAccessible(true);
+            Object factory=factoryField.get(device);
+            if(factory==null){frames.report("SKIN probe: command factory not ready");return;}
+            Field mapField=factory.getClass().getDeclaredField("commandConfigMap");mapField.setAccessible(true);
+            @SuppressWarnings("unchecked") Map<String,Object> map=(Map<String,Object>)mapField.get(factory);
+            Class<?> configClass=Class.forName("cn.ninebot.library.bluetooth.dynamic.config.CommandConfig",false,device.getClass().getClassLoader());
+            Constructor<?> ctor=configClass.getConstructor(String.class,String.class,String.class,int.class,String.class,Integer.class,int.class,int.class,String.class,Integer.class,String.class,String.class);
+            map.put("xskin_info",ctor.newInstance("xskin_info","tft","read",1,"",null,0x76,0,null,null,null,null));
+            frames.report("SKIN probe: injected xskin_info tft s_cmd=0x76 idx=1");
+            ClassLoader loader=type.getClassLoader();
+            Class<?> function=Class.forName(FUNCTION1,false,loader);
+            Object callback=Proxy.newProxyInstance(loader,new Class<?>[]{function},(proxy,methodName,args)->{
+                frames.report("SKIN probe reply "+methodName+" "+java.util.Arrays.toString(args));
+                return null;
+            });
+            type.getMethod("sendCommand",String.class,byte[].class,boolean.class,Integer.class,function).invoke(device,"xskin_info",null,false,0,callback);
+            frames.report("SKIN probe: sent");
+        }catch(Throwable e){frames.report("SKIN probe failed: "+e.getClass().getSimpleName()+": "+e.getMessage());}
     }
     private void send(Class<?> type,Object device,String name)throws ReflectiveOperationException{
         ClassLoader loader=type.getClassLoader();
